@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Auto Limit Reset</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --card: #ffffff; --text: #1c1c1a; --muted: #6b6b66; --line: #e3e3de;
+    --ok: #1f7a4d; --warn: #9a6400; --bad: #b3261e; --accent: #2f5fd0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161615; --card: #1f1f1d; --text: #ecece8; --muted: #9a9a93; --line: #33332f;
+      --ok: #5fcf96; --warn: #e2b04a; --bad: #f2776e; --accent: #8fb0ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 28px 0 8px; }
+  p { margin: 0 0 8px; }
+  .muted { color: var(--muted); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .grow { flex: 1 1 220px; }
+  input[type=password] { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--bg); color: var(--text); font: inherit; }
+  button { padding: 8px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--card);
+    color: var(--text); font: inherit; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; border: 1px solid currentColor; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  .name { font-weight: 600; overflow-wrap: anywhere; }
+  .bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin-top: 3px; }
+  .bar > i { display: block; height: 100%; background: var(--accent); }
+  .bar.full > i { background: var(--bad); }
+  .win { margin-top: 8px; font-size: 13px; }
+  ul { margin: 6px 0 0; padding-left: 18px; }
+  li { margin: 2px 0; overflow-wrap: anywhere; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  td, th { text-align: left; padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .scroll { overflow-x: auto; }
+  #error { color: var(--bad); margin-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Auto Limit Reset</h1>
+  <p class="muted" id="summary">Enter the management key to load the status.</p>
+
+  <div class="card">
+    <div class="row">
+      <div class="grow"><input id="key" type="password" placeholder="CLIProxyAPI management key" autocomplete="off" spellcheck="false"></div>
+      <label class="row"><input id="remember" type="checkbox"> Remember in this browser</label>
+      <button class="primary" id="load">Load</button>
+      <button id="check" disabled>Check now (dry run)</button>
+    </div>
+    <div id="error"></div>
+  </div>
+
+  <div id="content" hidden>
+    <h2>Rules</h2>
+    <div class="card" id="rules"></div>
+    <h2>Accounts</h2>
+    <div id="accounts"></div>
+    <h2>What a check would do</h2>
+    <div class="card" id="plans"><span class="muted">Press “Check now” to run the rules without spending anything.</span></div>
+    <h2>History</h2>
+    <div class="card scroll" id="history"></div>
+  </div>
+</main>
+<script>
+const STORE = 'auto-limit-reset-management-key';
+const $ = (id) => document.getElementById(id);
+const api = location.pathname.replace('/v0/resource/', '/v0/management/').replace(/\/status\/?$/, '');
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === 'class') node.className = v; else if (k === 'style') node.style.cssText = v; else node.setAttribute(k, v);
+  }
+  for (const child of children) node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  return node;
+}
+function when(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return isNaN(d) ? '' : d.toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+function headers() {
+  const key = $('key').value.trim();
+  return { Authorization: key.toLowerCase().startsWith('bearer ') ? key : 'Bearer ' + key };
+}
+
+async function call(method, path) {
+  const res = await fetch(api + path, { method, headers: headers() });
+  if (res.status === 401 || res.status === 403) throw new Error('The management key was rejected.');
+  if (!res.ok) throw new Error('The proxy answered HTTP ' + res.status + '.');
+  return res.json();
+}
+
+function render(data) {
+  const s = data.status;
+  $('content').hidden = false;
+  $('check').disabled = false;
+  const mode = !s.enabled ? 'Disabled' : s.dry_run ? 'Dry run: nothing is spent' : 'Live';
+  $('summary').textContent = `Version ${data.version}. ${mode}. Last check ${when(s.last_tick) || 'not yet'}.` + (s.error ? ' Error: ' + s.error : '');
+
+  const rules = $('rules'); rules.replaceChildren();
+  const set = s.settings || {};
+  const rows = [
+    ['Claude', set.claude_mode, s.decisions.claude], ['Codex', set.codex_mode, s.decisions.codex],
+  ];
+  for (const [name, m, decision] of rows) {
+    rules.append(el('p', {}, el('span', { class: 'name' }, name), ' ', el('span', { class: 'pill' }, m || 'off'), ' ', el('span', { class: 'muted' }, decision || 'no accounts')));
+  }
+  rules.append(el('p', { class: 'muted' },
+    `Skips a limit that lifts by itself within ${set.skip_if_resets_within}. Spends an expiring reset ${set.use_before_expiry} before it expires, when a window is at least ${set.expiry_min_usage_percent}% used. At most ${set.max_redeems_per_day} per account per day.`));
+
+  const list = $('accounts'); list.replaceChildren();
+  if (!s.accounts.length) list.append(el('div', { class: 'card muted' }, 'No Claude or Codex accounts match the plugin’s settings.'));
+  for (const a of s.accounts) {
+    const card = el('div', { class: 'card' });
+    const state = a.state || {};
+    const pill = a.error ? el('span', { class: 'pill bad' }, 'read failed')
+      : !a.known ? el('span', { class: 'pill' }, 'not read yet')
+      : state.limited ? el('span', { class: 'pill bad' }, 'limited') : el('span', { class: 'pill ok' }, 'serving');
+    card.append(el('div', { class: 'row' }, el('span', { class: 'name grow' }, a.account), el('span', { class: 'muted' }, a.provider), pill));
+    if (a.error) card.append(el('p', { class: 'bad' }, a.error));
+    for (const w of state.windows || []) {
+      const full = w.percent >= 100;
+      card.append(el('div', { class: 'win' },
+        `${w.key}: ${Math.round(w.percent)}%` + (w.resets_at ? `, resets ${when(w.resets_at)}` : ''),
+        el('div', { class: 'bar' + (full ? ' full' : '') }, el('i', { style: `width:${Math.min(100, Math.max(0, w.percent))}%` }))));
+    }
+    const credits = state.credits || [];
+    card.append(el('p', { class: 'win' }, credits.length ? `${credits.reduce((n, c) => n + (c.uses || 1), 0)} banked reset(s):` : (state.note || 'No banked resets.')));
+    if (credits.length) {
+      const ul = el('ul');
+      for (const c of credits) {
+        ul.append(el('li', {}, (c.label || c.id) + (c.expires_at ? `, expires ${when(c.expires_at)}` : '') + (c.clears ? `, clears ${c.clears.join(', ')}` : ', clears everything')));
+      }
+      card.append(ul);
+    }
+    list.append(card);
+  }
+
+  if (data.plans) {
+    const plans = $('plans'); plans.replaceChildren();
+    if (!data.plans.length) plans.append(el('span', { class: 'muted' }, 'Nothing would be spent right now.'));
+    for (const p of data.plans) plans.append(el('p', {}, `Would spend “${p.credit}” on ${p.account} (${p.provider}): ${p.why}.`));
+    if (data.check_error) plans.append(el('p', { class: 'bad' }, data.check_error));
+  }
+
+  const history = $('history'); history.replaceChildren();
+  if (!s.history.length) { history.append(el('span', { class: 'muted' }, 'No resets spent yet.')); return; }
+  const table = el('table', {}, el('tr', {}, ...['When', 'Account', 'Reset', 'Why', 'Result'].map((h) => el('th', {}, h))));
+  for (const r of s.history) {
+    table.append(el('tr', {}, el('td', {}, when(r.at)), el('td', {}, `${r.account} (${r.provider})`), el('td', {}, r.label || r.credit),
+      el('td', {}, r.reason), el('td', { class: r.spent ? 'ok' : 'warn' }, r.spent ? 'spent' : `${r.outcome}${r.detail ? ': ' + r.detail : ''}`)));
+  }
+  history.append(table);
+}
+
+async function run(method, path, button) {
+  $('error').textContent = '';
+  button.disabled = true;
+  try {
+    render(await call(method, path));
+    try {
+      if ($('remember').checked) localStorage.setItem(STORE, $('key').value.trim()); else localStorage.removeItem(STORE);
+    } catch (e) { /* storage can be unavailable; the page works without it */ }
+  } catch (e) {
+    $('error').textContent = e.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+$('load').onclick = () => run('GET', '/status', $('load'));
+$('check').onclick = () => run('POST', '/check', $('check'));
+$('key').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('load').click(); });
+try {
+  const saved = localStorage.getItem(STORE);
+  if (saved) { $('key').value = saved; $('remember').checked = true; $('load').click(); }
+} catch (e) { /* no saved key */ }
+</script>
+</body>
+</html>
