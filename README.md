@@ -13,6 +13,14 @@ It covers Claude subscription accounts and Codex accounts that CLIProxyAPI signs
 
 In the CLIProxyAPI management panel, open the plugin store, install **Auto Limit Reset** and enable it.
 
+If the plugin isn't listed in the store yet, add this repository as a store source in `config.yaml` and it will appear there:
+
+```yaml
+plugins:
+  store-sources:
+    - "https://raw.githubusercontent.com/nskha101/cliproxy-auto-limit-reset/main/registry.json"
+```
+
 To install by hand, download the zip for your platform from the [latest release](https://github.com/nskha101/cliproxy-auto-limit-reset/releases/latest), put the library from it in your plugins folder and add this to `config.yaml`:
 
 ```yaml

@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "auto-limit-reset",
+      "name": "Auto Limit Reset",
+      "description": "Spends banked Claude and Codex limit resets for you: when every account of a provider is out of usage, and shortly before a reset would expire. Configurable rules, safety caps, a dry-run mode and a status page.",
+      "author": "nskha101",
+      "repository": "https://github.com/nskha101/cliproxy-auto-limit-reset",
+      "homepage": "https://github.com/nskha101/cliproxy-auto-limit-reset",
+      "license": "MIT",
+      "tags": [
+        "Management",
+        "Claude",
+        "Codex",
+        "Quota"
+      ]
+    }
+  ]
+}
