@@ -38,10 +38,14 @@ jobs:
           - { goos: darwin, goarch: amd64, runner: macos-15-intel }
           - { goos: darwin, goarch: arm64, runner: macos-15 }
           - { goos: windows, goarch: amd64, runner: windows-2025, msystem: MINGW64, cc: mingw-w64-x86_64-gcc }
-          - { goos: windows, goarch: arm64, runner: windows-11-arm, msystem: CLANGARM64, cc: mingw-w64-clang-aarch64-clang }
+          - { goos: windows, goarch: arm64, runner: windows-11-arm, msystem: CLANGARM64, cc: mingw-w64-clang-aarch64-clang, shell: "msys2 {0}", cgo_cc: clang }
+    # MSYS2 ships no gcc for Windows on Arm, so that build runs inside the MSYS2
+    # shell, where its clang comes ahead of the runner's MSVC-targeted one.
     defaults:
       run:
-        shell: bash
+        shell: ${{ matrix.shell || 'bash' }}
+    env:
+      CC: ${{ matrix.cgo_cc }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -54,12 +58,6 @@ jobs:
           msystem: ${{ matrix.msystem }}
           path-type: inherit
           install: ${{ matrix.cc }} make
-      # MSYS2 ships no gcc for Windows on Arm, so cgo uses its clang there.
-      - name: Use clang for cgo
-        if: matrix.msystem == 'CLANGARM64'
-        run: |
-          echo "CC=clang" >> "${GITHUB_ENV}"
-          echo "C:\\msys64\\clangarm64\\bin" >> "${GITHUB_PATH}"
       - name: Resolve version
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
