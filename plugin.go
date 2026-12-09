@@ -91,6 +91,8 @@ func registration() map[string]any {
 					Description: "Spend a reset this long before it expires, so it isn't wasted. A duration such as 1h, or off."},
 				{Name: "expiry_min_usage_percent", Type: "number", Default: d.ExpiryMinUsagePercent,
 					Description: "Only spend an expiring reset when a window it clears is at least this percent used."},
+				{Name: "spend_when_left", Type: "number", Default: d.SpendWhenLeft,
+					Description: "Count a limit with this many percent or less left as reached, so the reset is spent just before the last account runs out instead of after. 0 waits for the provider to report the limit."},
 				{Name: "accounts", Type: "array", Default: []string{},
 					Description: "Limit the plugin to these accounts (email, credential file name or auth index). Empty means all Claude and Codex accounts."},
 				{Name: "max_redeems_per_day", Type: "integer", Default: d.MaxRedeemsPerDay,

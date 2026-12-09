@@ -35,6 +35,10 @@ type Config struct {
 	// ExpiryMinUsagePercent is the least usage a window needs before an expiring
 	// reset is spent on it.
 	ExpiryMinUsagePercent float64
+	// SpendWhenLeft counts a window with this many percent or less left as used
+	// up, so the limit rules fire just before the last account runs out instead
+	// of after. Zero waits for the provider to report the limit.
+	SpendWhenLeft float64
 
 	// Accounts limits the plugin to these accounts (email, file name or auth
 	// index). Empty means every Claude and Codex account.
@@ -85,6 +89,7 @@ type rawConfig struct {
 	SkipIfResetsWithin    *string  `yaml:"skip_if_resets_within"`
 	UseBeforeExpiry       *string  `yaml:"use_before_expiry"`
 	ExpiryMinUsagePercent *float64 `yaml:"expiry_min_usage_percent"`
+	SpendWhenLeft         *float64 `yaml:"spend_when_left"`
 	Accounts              []string `yaml:"accounts"`
 	CheckInterval         *string  `yaml:"check_interval"`
 	PollInterval          *string  `yaml:"poll_interval"`
@@ -151,6 +156,14 @@ func ParseConfig(data []byte) (Config, error) {
 			return cfg, fmt.Errorf("expiry_min_usage_percent: %v is not between 0 and 100", *raw.ExpiryMinUsagePercent)
 		}
 		cfg.ExpiryMinUsagePercent = *raw.ExpiryMinUsagePercent
+	}
+	if raw.SpendWhenLeft != nil {
+		// Past a quarter of a window this stops being "just before the limit" and
+		// starts spending resets that would mostly go unused.
+		if *raw.SpendWhenLeft < 0 || *raw.SpendWhenLeft > 25 {
+			return cfg, fmt.Errorf("spend_when_left: %v is not between 0 and 25", *raw.SpendWhenLeft)
+		}
+		cfg.SpendWhenLeft = *raw.SpendWhenLeft
 	}
 	if raw.MaxRedeemsPerDay != nil {
 		if *raw.MaxRedeemsPerDay < 1 {

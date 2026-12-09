@@ -45,6 +45,7 @@ Every setting is optional and goes under `plugins.configs.auto-limit-reset`. The
 | `skip_if_resets_within` | `30m` | Leave a limit alone when it lifts by itself this soon. `off` disables the check. |
 | `use_before_expiry` | `1h` | Spend a reset this long before it expires. `off` never spends a reset because of its expiry. |
 | `expiry_min_usage_percent` | `20` | Only spend an expiring reset when a window it clears is at least this used. |
+| `spend_when_left` | `0` | Count a limit with this many percent or less left as reached, so the reset is spent just before the last account runs out instead of after. `0` waits for the provider to report the limit. See below. |
 | `accounts` | all | Limit the plugin to these accounts: email, credential file name or auth index. |
 | `max_redeems_per_day` | `2` | Most resets spent on one account in 24 hours. |
 | `min_redeem_gap` | `10m` | Shortest time between two resets on one account. |
@@ -62,6 +63,14 @@ Durations are written like `30m`, `2h` or `1d`.
 - `off`: never spend a reset because of a limit. Expiring resets are still spent unless `use_before_expiry` is `off`.
 
 An account counts as limited when any of its usage windows is used up. For Claude that includes the weekly per-model limit, so an account that is out of Fable but not Opus is limited.
+
+### Spending just before the limit
+
+By default the rules wait until the provider reports an account as limited. In `all-limited` mode that means the last account has to hit its limit, and requests fail until the next check spends a reset, up to `check_interval` later.
+
+`spend_when_left: 2` closes that gap: a window with 2% or less left counts as used up, so the reset is spent while the last account still serves requests. You give up those last 2% of the window. An account within 10 points of the setting has its usage read every `check_interval` instead of every `poll_interval`, so the rules see it climb.
+
+If a provider won't apply a reset to an account that isn't limited yet, the plugin keeps the reset, stops trying early on that account for an hour, and spends it when the limit arrives.
 
 ### Example
 

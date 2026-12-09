@@ -245,7 +245,7 @@ func TestPicksTheResetThatClearsTheBlockingWindow(t *testing.T) {
 	// Only the weekly limit is hit. The Fable reset doesn't clear it, the full one does.
 	state, _ := parseClaudeUsage([]byte(claudeUsageBody(10, 100, 50, "2027-06-01T00:00:00+00:00")), t0)
 	v := &view{auth: claudeAuth("a", true), state: state, hasRead: true}
-	c, found, why := pick(DefaultConfig(), newState(), ProviderClaude, v, t0)
+	c, found, why := pick(DefaultConfig(), newState(), ProviderClaude, v, v.pressure(DefaultConfig()), t0)
 	if !found || c.ID != "full-reset" {
 		t.Fatalf("picked %+v (%s), want the full reset even though the Fable reset expires sooner", c, why)
 	}
@@ -408,7 +408,7 @@ func TestParseConfig(t *testing.T) {
 		cfg.UseBeforeExpiry != 0 || len(cfg.Accounts) != 1 || cfg.MaxRedeemsPerDay != 1 {
 		t.Fatalf("cfg = %+v", cfg)
 	}
-	for _, bad := range []string{"claude_mode: sometimes", "check_interval: 1s", "skip_if_resets_within: soon", "expiry_min_usage_percent: 140", "max_redeems_per_day: 0"} {
+	for _, bad := range []string{"claude_mode: sometimes", "check_interval: 1s", "skip_if_resets_within: soon", "expiry_min_usage_percent: 140", "spend_when_left: 40", "max_redeems_per_day: 0"} {
 		if _, err := ParseConfig([]byte(bad)); err == nil {
 			t.Errorf("%q was accepted", bad)
 		}
@@ -432,5 +432,108 @@ func TestStateSurvivesARestart(t *testing.T) {
 	}
 	if empty, err := LoadState(filepath.Join(t.TempDir(), "missing.json")); err != nil || empty.Pending == nil {
 		t.Fatalf("missing file: %+v %v", empty, err)
+	}
+}
+
+func earlyConfig() Config {
+	cfg := DefaultConfig()
+	cfg.SpendWhenLeft = 2
+	return cfg
+}
+
+func TestSpendWhenLeftSpendsBeforeTheLastAccountRunsOut(t *testing.T) {
+	now := t0
+	host := &fakeHost{
+		auths: []Auth{claudeAuth("a", false), claudeAuth("b", true)},
+		replies: map[string][]HTTPResponse{
+			// a still serves at 98.5% of its 5-hour window; b is out of Fable for the week.
+			"GET a " + claudeUsageURL: ok(claudeUsageBody(98.5, 40, 30, "2026-12-10T22:00:00+00:00")),
+			"GET b " + claudeUsageURL: ok(claudeUsageBody(20, 60, 100, "2026-12-10T22:00:00+00:00")),
+			redeemURL("b"):            ok(`{"result":"reset"}`),
+		},
+	}
+	e := newTestEngine(t, host, earlyConfig(), &now)
+	plans, err := e.Tick(context.Background(), false)
+	if err != nil || len(plans) != 1 || plans[0].Auth.AuthIndex != "b" {
+		t.Fatalf("plans=%+v err=%v, want one reset on b, which stays limited longest", plans, err)
+	}
+	if d := e.Status().Decisions["claude"]; !strings.Contains(d, "within 2% of a limit") {
+		t.Fatalf("decision = %q", d)
+	}
+}
+
+func TestSpendWhenLeftOffWaitsForTheLimit(t *testing.T) {
+	now := t0
+	host := &fakeHost{
+		auths: []Auth{claudeAuth("a", false), claudeAuth("b", true)},
+		replies: map[string][]HTTPResponse{
+			"GET a " + claudeUsageURL: ok(claudeUsageBody(98.5, 40, 30, "2026-12-10T22:00:00+00:00")),
+			"GET b " + claudeUsageURL: ok(claudeUsageBody(20, 60, 100, "2026-12-10T22:00:00+00:00")),
+		},
+	}
+	e := newTestEngine(t, host, DefaultConfig(), &now)
+	if plans, _ := e.Tick(context.Background(), false); len(plans) != 0 {
+		t.Fatalf("planned %+v with spend_when_left off", plans)
+	}
+}
+
+func TestSpendWhenLeftKeepsTheResetWhenTheProviderRefusesEarly(t *testing.T) {
+	now := t0
+	host := &fakeHost{
+		auths: []Auth{claudeAuth("a", false)},
+		replies: map[string][]HTTPResponse{
+			"GET a " + claudeUsageURL: {
+				{Status: 200, Body: []byte(claudeUsageBody(99, 40, 30, "2026-12-10T22:00:00+00:00"))},
+				{Status: 200, Body: []byte(claudeUsageBody(99, 40, 30, "2026-12-10T22:00:00+00:00"))},
+				{Status: 200, Body: []byte(claudeUsageBody(100, 40, 30, "2026-12-10T22:00:00+00:00"))},
+			},
+			redeemURL("a"): {{Status: 200, Body: []byte(`{"result":"not_limited"}`)}, {Status: 200, Body: []byte(`{"result":"reset"}`)}},
+		},
+	}
+	e := newTestEngine(t, host, earlyConfig(), &now)
+	if plans, _ := e.Tick(context.Background(), false); len(plans) != 1 || plans[0].Reason != "early" {
+		t.Fatalf("plans=%+v, want one early spend", plans)
+	}
+	// Refused early: no more early tries on that reset.
+	now = now.Add(time.Minute)
+	if plans, _ := e.Tick(context.Background(), false); len(plans) != 0 {
+		t.Fatalf("planned %+v right after an early refusal", plans)
+	}
+	// The real limit arrives minutes later: the same reset is still spendable.
+	now = now.Add(2 * time.Minute)
+	e.views["a"].auth.Unavailable = true
+	host.auths[0].Unavailable = true
+	e.views["a"].state.ReadAt = now.Add(-time.Hour)
+	plans, _ := e.Tick(context.Background(), false)
+	if len(plans) != 1 || plans[0].Reason != "limit" || plans[0].Credit.ID != "full-reset" {
+		t.Fatalf("plans=%+v, want the full reset spent on the real limit", plans)
+	}
+	if n := len(host.sent("POST", "reset_rate_limits")); n != 2 {
+		t.Fatalf("%d redeem requests, want 2", n)
+	}
+}
+
+func TestNearLimitAccountsAreReadEveryCheck(t *testing.T) {
+	now := t0
+	host := &fakeHost{
+		auths: []Auth{claudeAuth("a", false)},
+		replies: map[string][]HTTPResponse{
+			"GET a " + claudeUsageURL: ok(claudeUsageBody(91, 40, 30, "2026-12-10T22:00:00+00:00")),
+		},
+	}
+	e := newTestEngine(t, host, earlyConfig(), &now)
+	_, _ = e.Tick(context.Background(), false)
+	now = now.Add(time.Minute)
+	_, _ = e.Tick(context.Background(), false)
+	if n := len(host.sent("GET", "usage")); n != 2 {
+		t.Fatalf("%d usage reads, want one per check at 91%% used", n)
+	}
+	host.replies["GET a "+claudeUsageURL] = ok(claudeUsageBody(50, 40, 30, "2026-12-10T22:00:00+00:00"))
+	now = now.Add(time.Minute)
+	_, _ = e.Tick(context.Background(), false)
+	now = now.Add(time.Minute)
+	_, _ = e.Tick(context.Background(), false)
+	if n := len(host.sent("GET", "usage")); n != 3 {
+		t.Fatalf("%d usage reads, want the normal poll interval once usage drops", n)
 	}
 }

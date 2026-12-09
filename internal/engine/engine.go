@@ -31,12 +31,62 @@ func (v *view) naturalReset() time.Time {
 	return v.auth.NextRetryAfter
 }
 
+// pressure is how the limit rules see an account: limited by the provider, or
+// close enough to a limit that spend_when_left counts it as limited.
+type pressure struct {
+	limited bool
+	// early is set when the account still serves requests and only
+	// spend_when_left counts it as limited.
+	early    bool
+	blocking []string
+	reset    time.Time
+}
+
+func (v *view) pressure(cfg Config) pressure {
+	p := pressure{limited: v.state.Limited, blocking: v.state.Blocking, reset: v.naturalReset()}
+	if p.limited || cfg.SpendWhenLeft <= 0 {
+		return p
+	}
+	for _, w := range v.state.Windows {
+		if 100-w.Percent <= cfg.SpendWhenLeft {
+			p.blocking = append(p.blocking, w.Key)
+			if w.ResetsAt.After(p.reset) {
+				p.reset = w.ResetsAt
+			}
+		}
+	}
+	p.limited = len(p.blocking) > 0
+	p.early = p.limited
+	return p
+}
+
+// nearLimit reports whether an account is close enough to spend_when_left that
+// its usage has to be read every check rather than every poll. Without that, an
+// account could go from 90% to 100% between two polls and the early spend would
+// never get its chance.
+func (v *view) nearLimit(cfg Config) bool {
+	if cfg.SpendWhenLeft <= 0 || v.state.Limited {
+		return false
+	}
+	for _, w := range v.state.Windows {
+		if 100-w.Percent <= cfg.SpendWhenLeft+nearMargin {
+			return true
+		}
+	}
+	return false
+}
+
+// nearMargin is how many points above spend_when_left an account starts being
+// read every check.
+const nearMargin = 10
+
 // Plan is one reset the rules decided to spend.
 type Plan struct {
 	Provider string
 	Auth     Auth
 	Credit   Credit
-	// Reason is "limit" or "expiry".
+	// Reason is "limit", "early" (spend_when_left counted an account as limited)
+	// or "expiry".
 	Reason string
 	Why    string
 }
@@ -191,6 +241,9 @@ func (e *Engine) shouldRead(v *view, cfg Config, now time.Time) bool {
 	if v.auth.Unavailable && !v.state.Limited {
 		return true
 	}
+	if v.nearLimit(cfg) && age >= cfg.CheckInterval-time.Second {
+		return true
+	}
 	// The limit should have lifted by itself: confirm it before judging the group.
 	if v.state.Limited && !v.state.NaturalReset.IsZero() && now.After(v.state.NaturalReset) {
 		return true
@@ -248,6 +301,17 @@ func (e *Engine) redeem(ctx context.Context, p Plan, cfg Config, now time.Time) 
 		}
 	case OutcomeNothingToReset, OutcomeNoCredit:
 		delete(e.state.Pending, key)
+		if p.Reason == "early" && outcome == OutcomeNothingToReset {
+			// The provider won't reset an account that isn't limited yet. Stop
+			// trying early, but keep the reset for the real limit, which may be
+			// minutes away.
+			// "not limited" is about the account, not this reset, so the other
+			// resets on it would be refused too.
+			e.state.Blocked[earlyKey(p.Provider, p.Auth)] = now.Add(time.Hour)
+			e.state.record(rec)
+			e.host.Log("warn", fmt.Sprintf("auto-limit-reset: upstream won't spend %q on %s before it is limited (%s); waiting for the limit", creditName(p.Credit), p.Auth.Label(), detail), fields)
+			return
+		}
 		e.state.Blocked[key] = now.Add(time.Hour)
 		e.state.record(rec)
 		e.host.Log("warn", fmt.Sprintf("auto-limit-reset: upstream refused %q on %s (%s); leaving it alone for an hour", creditName(p.Credit), p.Auth.Label(), detail), fields)
@@ -267,6 +331,9 @@ func (e *Engine) redeem(ctx context.Context, p Plan, cfg Config, now time.Time) 
 		e.host.Log("warn", fmt.Sprintf("auto-limit-reset: no clear answer redeeming %q on %s (%s); retrying later", creditName(p.Credit), p.Auth.Label(), detail), fields)
 	}
 }
+
+// earlyKey blocks early spends on an account after the provider refused one.
+func earlyKey(provider string, a Auth) string { return provider + "|" + a.AuthIndex + "|early" }
 
 func creditName(c Credit) string {
 	if c.Label != "" {
@@ -309,11 +376,19 @@ func allowed(cfg Config, st *State, provider string, a Auth, c Credit, now time.
 }
 
 // pick returns the soonest-expiring credit that clears everything blocking the account.
-func pick(cfg Config, st *State, provider string, v *view, now time.Time) (Credit, bool, string) {
+func pick(cfg Config, st *State, provider string, v *view, p pressure, now time.Time) (Credit, bool, string) {
 	why := "no banked reset"
 	for _, c := range v.state.Credits { // sorted by expiry
-		if !c.covers(v.state.Blocking) {
-			why = "no banked reset clears " + strings.Join(v.state.Blocking, ", ")
+		if !c.covers(p.blocking) {
+			why = "no banked reset clears " + strings.Join(p.blocking, ", ")
+			continue
+		}
+		if p.early && c.RequiresLimit {
+			why = "the provider only accepts this reset once the account is limited"
+			continue
+		}
+		if until, blocked := st.Blocked[earlyKey(provider, v.auth)]; p.early && blocked && until.After(now) {
+			why = "the provider refused this reset before the limit; waiting for the limit"
 			continue
 		}
 		ok, reason := allowed(cfg, st, provider, v.auth, c, now)
@@ -326,6 +401,20 @@ func pick(cfg Config, st *State, provider string, v *view, now time.Time) (Credi
 	return Credit{}, false, why
 }
 
+// candidate is an account the limit rule may spend on.
+type candidate struct {
+	v *view
+	p pressure
+}
+
+// reason is the plan reason for spending on this account.
+func (c candidate) reason() string {
+	if c.p.early {
+		return "early"
+	}
+	return "limit"
+}
+
 // planLimit applies the limit rule for one provider and explains its decision.
 func planLimit(cfg Config, provider string, group []*view, st *State, now time.Time) ([]Plan, string) {
 	mode := cfg.mode(provider)
@@ -335,15 +424,24 @@ func planLimit(cfg Config, provider string, group []*view, st *State, now time.T
 	if len(group) == 0 {
 		return nil, "no accounts"
 	}
-	var limited []*view
-	unknown := 0
+	var limited []candidate
+	unknown, early := 0, 0
 	for _, v := range group {
-		switch {
-		case !v.fresh(cfg, now):
+		if !v.fresh(cfg, now) {
 			unknown++
-		case v.state.Limited:
-			limited = append(limited, v)
+			continue
 		}
+		if p := v.pressure(cfg); p.limited {
+			limited = append(limited, candidate{v, p})
+			if p.early {
+				early++
+			}
+		}
+	}
+	// "limited" in the decisions also covers accounts spend_when_left counts.
+	state := "limited"
+	if early > 0 {
+		state = fmt.Sprintf("limited or within %g%% of a limit", cfg.SpendWhenLeft)
 	}
 	if len(limited) == 0 {
 		if unknown > 0 {
@@ -355,53 +453,57 @@ func planLimit(cfg Config, provider string, group []*view, st *State, now time.T
 	if mode == ModeAllLimited {
 		if len(limited) < len(group) {
 			if unknown > 0 {
-				return nil, fmt.Sprintf("%d of %d accounts limited, usage unknown for %d: not spending without the full picture", len(limited), len(group), unknown)
+				return nil, fmt.Sprintf("%d of %d accounts %s, usage unknown for %d: not spending without the full picture", len(limited), len(group), state, unknown)
 			}
-			return nil, fmt.Sprintf("%d of %d accounts limited, the rest still serve requests", len(limited), len(group))
+			return nil, fmt.Sprintf("%d of %d accounts %s, the rest still serve requests", len(limited), len(group), state)
 		}
 		// Everything is limited. If one account comes back soon anyway, wait for it.
 		if soonest := soonestReset(limited); !soonest.IsZero() && soonest.Sub(now) <= cfg.SkipIfResetsWithin {
-			return nil, fmt.Sprintf("all %d accounts limited, but one resets by itself at %s", len(group), soonest.UTC().Format(time.RFC3339))
+			return nil, fmt.Sprintf("all %d accounts %s, but one resets by itself at %s", len(group), state, soonest.UTC().Format(time.RFC3339))
 		}
 		// Spend on the account that would otherwise stay limited longest.
-		sort.SliceStable(limited, func(i, j int) bool { return limited[i].naturalReset().After(limited[j].naturalReset()) })
+		sort.SliceStable(limited, func(i, j int) bool { return limited[i].p.reset.After(limited[j].p.reset) })
 		reasons := []string{}
-		for _, v := range limited {
-			c, ok, why := pick(cfg, st, provider, v, now)
+		for _, c := range limited {
+			credit, ok, why := pick(cfg, st, provider, c.v, c.p, now)
 			if !ok {
-				reasons = append(reasons, v.auth.Label()+": "+why)
+				reasons = append(reasons, c.v.auth.Label()+": "+why)
 				continue
 			}
-			plan := Plan{Provider: provider, Auth: v.auth, Credit: c, Reason: "limit",
-				Why: fmt.Sprintf("all %d %s accounts are limited", len(group), provider)}
-			return []Plan{plan}, fmt.Sprintf("all %d accounts limited: spending %q on %s", len(group), creditName(c), v.auth.Label())
+			plan := Plan{Provider: provider, Auth: c.v.auth, Credit: credit, Reason: c.reason(),
+				Why: fmt.Sprintf("all %d %s accounts are %s", len(group), provider, state)}
+			return []Plan{plan}, fmt.Sprintf("all %d accounts %s: spending %q on %s", len(group), state, creditName(credit), c.v.auth.Label())
 		}
-		return nil, fmt.Sprintf("all %d accounts limited and nothing to spend (%s)", len(group), strings.Join(reasons, "; "))
+		return nil, fmt.Sprintf("all %d accounts %s and nothing to spend (%s)", len(group), state, strings.Join(reasons, "; "))
 	}
 
 	// any-limited: each limited account is handled by itself.
 	var plans []Plan
 	notes := []string{}
-	for _, v := range limited {
-		if reset := v.naturalReset(); !reset.IsZero() && reset.Sub(now) <= cfg.SkipIfResetsWithin {
-			notes = append(notes, v.auth.Label()+": resets by itself soon")
+	for _, c := range limited {
+		if reset := c.p.reset; !reset.IsZero() && reset.Sub(now) <= cfg.SkipIfResetsWithin {
+			notes = append(notes, c.v.auth.Label()+": resets by itself soon")
 			continue
 		}
-		c, ok, why := pick(cfg, st, provider, v, now)
+		credit, ok, why := pick(cfg, st, provider, c.v, c.p, now)
 		if !ok {
-			notes = append(notes, v.auth.Label()+": "+why)
+			notes = append(notes, c.v.auth.Label()+": "+why)
 			continue
 		}
-		plans = append(plans, Plan{Provider: provider, Auth: v.auth, Credit: c, Reason: "limit", Why: "the account is limited"})
-		notes = append(notes, fmt.Sprintf("%s: spending %q", v.auth.Label(), creditName(c)))
+		why = "the account is limited"
+		if c.p.early {
+			why = fmt.Sprintf("the account is within %g%% of a limit", cfg.SpendWhenLeft)
+		}
+		plans = append(plans, Plan{Provider: provider, Auth: c.v.auth, Credit: credit, Reason: c.reason(), Why: why})
+		notes = append(notes, fmt.Sprintf("%s: spending %q", c.v.auth.Label(), creditName(credit)))
 	}
-	return plans, fmt.Sprintf("%d of %d accounts limited (%s)", len(limited), len(group), strings.Join(notes, "; "))
+	return plans, fmt.Sprintf("%d of %d accounts %s (%s)", len(limited), len(group), state, strings.Join(notes, "; "))
 }
 
-func soonestReset(views []*view) time.Time {
+func soonestReset(limited []candidate) time.Time {
 	var soonest time.Time
-	for _, v := range views {
-		if r := v.naturalReset(); !r.IsZero() && (soonest.IsZero() || r.Before(soonest)) {
+	for _, c := range limited {
+		if r := c.p.reset; !r.IsZero() && (soonest.IsZero() || r.Before(soonest)) {
 			soonest = r
 		}
 	}
@@ -486,6 +588,7 @@ func (e *Engine) Status() Status {
 			"skip_if_resets_within":    e.cfg.SkipIfResetsWithin.String(),
 			"use_before_expiry":        e.cfg.UseBeforeExpiry.String(),
 			"expiry_min_usage_percent": e.cfg.ExpiryMinUsagePercent,
+			"spend_when_left":          e.cfg.SpendWhenLeft,
 			"accounts":                 e.cfg.Accounts,
 			"check_interval":           e.cfg.CheckInterval.String(),
 			"poll_interval":            e.cfg.PollInterval.String(),

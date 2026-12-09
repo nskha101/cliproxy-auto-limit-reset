@@ -117,6 +117,7 @@ function render(data) {
     rules.append(el('p', {}, el('span', { class: 'name' }, name), ' ', el('span', { class: 'pill' }, m || 'off'), ' ', el('span', { class: 'muted' }, decision || 'no accounts')));
   }
   rules.append(el('p', { class: 'muted' },
+    (set.spend_when_left > 0 ? `Counts a limit with ${set.spend_when_left}% or less left as reached. ` : '') +
     `Skips a limit that lifts by itself within ${set.skip_if_resets_within}. Spends an expiring reset ${set.use_before_expiry} before it expires, when a window is at least ${set.expiry_min_usage_percent}% used. At most ${set.max_redeems_per_day} per account per day.`));
 
   const list = $('accounts'); list.replaceChildren();
