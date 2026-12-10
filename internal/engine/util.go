@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -87,6 +88,10 @@ func deepString(v any, key string) string {
 	return ""
 }
 
+// ErrThrottled is a read the provider refused with HTTP 429. Anthropic's usage
+// endpoint allows only a few reads per account every few minutes.
+var ErrThrottled = errors.New("upstream rate limited the request (HTTP 429)")
+
 func checkStatus(resp HTTPResponse) error {
 	switch {
 	case resp.Status >= 200 && resp.Status < 300:
@@ -94,7 +99,7 @@ func checkStatus(resp HTTPResponse) error {
 	case resp.Status == 401 || resp.Status == 403:
 		return fmt.Errorf("upstream rejected the account's token (HTTP %d)", resp.Status)
 	case resp.Status == 429:
-		return fmt.Errorf("upstream rate limited the request (HTTP 429)")
+		return ErrThrottled
 	}
 	return fmt.Errorf("upstream returned HTTP %d: %s", resp.Status, snippet(resp.Body))
 }

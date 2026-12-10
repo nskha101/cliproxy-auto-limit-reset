@@ -130,6 +130,7 @@ function render(data) {
       : state.limited ? el('span', { class: 'pill bad' }, 'limited') : el('span', { class: 'pill ok' }, 'serving');
     card.append(el('div', { class: 'row' }, el('span', { class: 'name grow' }, a.account), el('span', { class: 'muted' }, a.provider), pill));
     if (a.error) card.append(el('p', { class: 'bad' }, a.error));
+    else if (a.throttled_until) card.append(el('p', { class: 'muted' }, `Showing the read from ${when(state.read_at)}. The provider is limiting usage reads, next try ${when(a.throttled_until)}.`));
     for (const w of state.windows || []) {
       const full = w.percent >= 100;
       card.append(el('div', { class: 'win' },

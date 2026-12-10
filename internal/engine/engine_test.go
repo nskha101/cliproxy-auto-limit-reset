@@ -537,3 +537,48 @@ func TestNearLimitAccountsAreReadEveryCheck(t *testing.T) {
 		t.Fatalf("%d usage reads, want the normal poll interval once usage drops", n)
 	}
 }
+
+func TestThrottledReadsBackOffAndKeepTheLastState(t *testing.T) {
+	now := t0
+	host := &fakeHost{
+		auths: []Auth{claudeAuth("a", false)},
+		replies: map[string][]HTTPResponse{
+			"GET a " + claudeUsageURL: {
+				ok(claudeUsageBody(91, 40, 30, "2026-12-10T22:00:00+00:00"))[0],
+				{Status: 429},
+				ok(claudeUsageBody(92, 40, 30, "2026-12-10T22:00:00+00:00"))[0],
+			},
+		},
+	}
+	e := newTestEngine(t, host, earlyConfig(), &now)
+	tick := func(d time.Duration) {
+		now = now.Add(d)
+		_, _ = e.Tick(context.Background(), false)
+	}
+	tick(0)
+	tick(time.Minute) // throttled: wait 2 minutes
+	st := e.Status().Accounts[0]
+	if st.Error != "" || !st.Known || st.ThrottledUntil.IsZero() {
+		t.Fatalf("a throttled read should keep the last state without an error: %+v", st)
+	}
+	tick(time.Minute)
+	if n := len(host.sent("GET", "usage")); n != 2 {
+		t.Fatalf("%d usage reads, want none while throttled", n)
+	}
+	tick(time.Minute)
+	if n := len(host.sent("GET", "usage")); n != 3 {
+		t.Fatalf("%d usage reads, want a retry once the backoff ends", n)
+	}
+	if st := e.Status().Accounts[0]; !st.ThrottledUntil.IsZero() {
+		t.Fatalf("a good read should clear the throttle: %+v", st)
+	}
+	// Near a limit, reads keep the spacing the provider allowed.
+	tick(time.Minute)
+	if n := len(host.sent("GET", "usage")); n != 3 {
+		t.Fatalf("%d usage reads, want the learned 2 minute spacing near a limit", n)
+	}
+	tick(time.Minute)
+	if n := len(host.sent("GET", "usage")); n != 4 {
+		t.Fatalf("%d usage reads, want a read after the learned spacing", n)
+	}
+}

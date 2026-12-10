@@ -70,6 +70,8 @@ By default the rules wait until the provider reports an account as limited. In `
 
 `spend_when_left: 2` closes that gap: a window with 2% or less left counts as used up, so the reset is spent while the last account still serves requests. You give up those last 2% of the window. An account within 10 points of the setting has its usage read every `check_interval` instead of every `poll_interval`, so the rules see it climb.
 
+Anthropic's usage endpoint allows only a few reads per account every few minutes. When it answers with HTTP 429, the plugin keeps the last reading, waits twice as long before the next read (up to `poll_interval`), and keeps that spacing for later reads near a limit. The status page notes the throttle instead of reporting a failed read.
+
 If a provider won't apply a reset to an account that isn't limited yet, the plugin keeps the reset, stops trying early on that account for an hour, and spends it when the limit arrives.
 
 ### Example

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -16,6 +17,18 @@ type view struct {
 	hasRead bool
 	readErr string
 	errAt   time.Time
+	// gap is the spacing between reads the provider tolerates, learned from
+	// 429s. It only ever slows reads down, and retryAt holds off the next one.
+	gap     time.Duration
+	retryAt time.Time
+}
+
+// throttled records a 429. The account is read no sooner than twice the last
+// spacing, up to the normal poll interval, and the spacing is kept for later
+// reads near a limit.
+func (v *view) throttled(cfg Config, now time.Time) {
+	v.gap = min(max(2*v.gap, 2*cfg.CheckInterval), max(cfg.PollInterval, cfg.CheckInterval))
+	v.retryAt = now.Add(v.gap)
 }
 
 // fresh reports whether the last upstream read is recent enough to act on.
@@ -184,11 +197,19 @@ func (e *Engine) Tick(ctx context.Context, forceDryRun bool) ([]Plan, error) {
 		v.auth = a
 		if e.shouldRead(v, cfg, now) {
 			state, errRead := p.Read(ctx, e.host, a, cfg, now)
-			if errRead != nil {
+			switch {
+			case errors.Is(errRead, ErrThrottled):
+				v.throttled(cfg, now)
+				fields := map[string]any{"provider": provider, "retry_in": v.gap.String()}
+				if !v.hasRead {
+					v.readErr, v.errAt = errRead.Error(), now
+				}
+				e.host.Log("info", "auto-limit-reset: upstream throttled the usage read for "+a.Label(), fields)
+			case errRead != nil:
 				v.readErr, v.errAt = errRead.Error(), now
 				e.host.Log("warn", "auto-limit-reset: could not read "+a.Label(), map[string]any{"provider": provider, "error": errRead.Error()})
-			} else {
-				v.state, v.hasRead, v.readErr = state, true, ""
+			default:
+				v.state, v.hasRead, v.readErr, v.retryAt = state, true, "", time.Time{}
 			}
 		}
 		groups[provider] = append(groups[provider], v)
@@ -228,6 +249,9 @@ func (e *Engine) Tick(ctx context.Context, forceDryRun bool) ([]Plan, error) {
 // healthy account is polled slowly. One the host just marked unavailable is read
 // at once, because that is the moment a limit rule may fire.
 func (e *Engine) shouldRead(v *view, cfg Config, now time.Time) bool {
+	if now.Before(v.retryAt) {
+		return false
+	}
 	if v.readErr != "" && now.Sub(v.errAt) < cfg.CheckInterval*2 {
 		return false
 	}
@@ -241,7 +265,7 @@ func (e *Engine) shouldRead(v *view, cfg Config, now time.Time) bool {
 	if v.auth.Unavailable && !v.state.Limited {
 		return true
 	}
-	if v.nearLimit(cfg) && age >= cfg.CheckInterval-time.Second {
+	if v.nearLimit(cfg) && age >= max(cfg.CheckInterval, v.gap)-time.Second {
 		return true
 	}
 	// The limit should have lifted by itself: confirm it before judging the group.
@@ -556,6 +580,9 @@ type AccountStatus struct {
 	State           AccountState `json:"state"`
 	Known           bool         `json:"known"`
 	Error           string       `json:"error,omitempty"`
+	// ThrottledUntil is set while the provider is refusing reads. The state above
+	// is the last good read, so it is still shown.
+	ThrottledUntil time.Time `json:"throttled_until,omitzero"`
 }
 
 // Status is the engine's current picture, for the status page and API.
@@ -601,10 +628,14 @@ func (e *Engine) Status() Status {
 		s.Decisions[k] = v
 	}
 	for _, v := range e.views {
-		s.Accounts = append(s.Accounts, AccountStatus{
+		st := AccountStatus{
 			Provider: v.auth.Provider, Account: v.auth.Label(), AuthIndex: v.auth.AuthIndex,
 			HostUnavailable: v.auth.Unavailable, State: v.state, Known: v.hasRead, Error: v.readErr,
-		})
+		}
+		if v.retryAt.After(e.now()) {
+			st.ThrottledUntil = v.retryAt
+		}
+		s.Accounts = append(s.Accounts, st)
 	}
 	sort.Slice(s.Accounts, func(i, j int) bool {
 		if s.Accounts[i].Provider != s.Accounts[j].Provider {
