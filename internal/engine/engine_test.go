@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -580,5 +581,28 @@ func TestThrottledReadsBackOffAndKeepTheLastState(t *testing.T) {
 	tick(time.Minute)
 	if n := len(host.sent("GET", "usage")); n != 4 {
 		t.Fatalf("%d usage reads, want a read after the learned spacing", n)
+	}
+}
+
+func TestStateFileIsNotLoadedAsAnAccount(t *testing.T) {
+	dir := t.TempDir()
+	auths := []Auth{{AuthIndex: "a", Path: filepath.Join(dir, "claude-a.json")}}
+	path := StatePath(Config{}, auths)
+	if strings.HasSuffix(path, ".json") {
+		t.Fatalf("state path %s ends in .json, which CLIProxyAPI loads as a credential", path)
+	}
+	legacy := filepath.Join(filepath.Dir(path), "state.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte(`{"history":[{"credit":"old"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadState(path)
+	if err != nil || len(s.History) != 1 {
+		t.Fatalf("legacy state not carried over: %v %+v", err, s.History)
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("legacy state.json should be gone, stat: %v", err)
 	}
 }
